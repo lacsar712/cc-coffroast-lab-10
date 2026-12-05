@@ -1,40 +1,90 @@
 # -*- coding: utf-8 -*-
-"""联读门闩 · 咖啡烘焙曲线台。"""
+"""联读门闩 · 咖啡烘焙曲线台。
+
+CR-云南-13 收口：出厂封袋旁灯按「已封签」单列判定。已封袋不得再被点亮成
+可继续（绿）；阻断队列须把已封回改风险明列，拒因与封袋列表、签发详情保持
+同一口径。
+"""
 from __future__ import annotations
 from typing import Any
 from db import connect
 
+PACK_TABLES = {
+    "beans": ("green_bean", "生豆入仓", "bean_lot"),
+    "batches": ("roast_batch", "烘焙批", "batch_no"),
+    "curves": ("roast_curve", "温升曲线", "batch_no"),
+    "cracks": ("first_crack", "一爆标记", "batch_no"),
+    "cools": ("bean_cool", "出豆冷却", "batch_no"),
+    "cups": ("cup_color", "色泽杯测", "batch_no"),
+    "moistures": ("moisture_recheck", "含水复测", "batch_no"),
+    "packs": ("pack_seal", "出厂封袋", "batch_no"),
+}
+
+
+def _rows(conn, table: str, ref_key: str, ref: str) -> list[dict[str, Any]]:
+    if ref:
+        q = f"SELECT * FROM {table} WHERE {ref_key}=? ORDER BY id DESC LIMIT 8"
+        return [dict(r) for r in conn.execute(q, (ref,)).fetchall()]
+    q = f"SELECT * FROM {table} ORDER BY id DESC LIMIT 8"
+    return [dict(r) for r in conn.execute(q).fetchall()]
+
 
 def snapshot(ref: str = "") -> dict[str, Any]:
     with connect() as conn:
-        packs = {
-        "beans": conn.execute("SELECT * FROM green_bean ORDER BY id DESC LIMIT 8").fetchall(),
-        "batches": conn.execute("SELECT * FROM roast_batch ORDER BY id DESC LIMIT 8").fetchall(),
-        "curves": conn.execute("SELECT * FROM roast_curve ORDER BY id DESC LIMIT 8").fetchall(),
-        "cracks": conn.execute("SELECT * FROM first_crack ORDER BY id DESC LIMIT 8").fetchall(),
-        "cools": conn.execute("SELECT * FROM bean_cool ORDER BY id DESC LIMIT 8").fetchall(),
-        "cups": conn.execute("SELECT * FROM cup_color ORDER BY id DESC LIMIT 8").fetchall(),
-        "moistures": conn.execute("SELECT * FROM moisture_recheck ORDER BY id DESC LIMIT 8").fetchall(),
-        "packs": conn.execute("SELECT * FROM pack_seal ORDER BY id DESC LIMIT 8").fetchall(),
-        }
-    out = {k: [dict(r) for r in rows] for k, rows in packs.items()}
+        out = {k: _rows(conn, table, ref_key, ref) for k, (table, _title, ref_key) in PACK_TABLES.items()}
+
     checks = []
     for k, rows in out.items():
+        if k == "packs":
+            checks.append(_pack_check(rows, ref))
+            continue
         ok = bool(rows)
         checks.append({
             "title": k,
+            "code": "has_rows" if ok else "empty",
             "ok": ok,
             "detail": ("已有记录" if ok else "尚无记录") + (f" · 引用={ref}" if ref else ""),
         })
+
     from services.rules import rules_bundle
     return {
         "ref": ref,
         "pages": out,
         "rules": rules_bundle(),
         "readiness": {
-            "summary_zh": "联读齐套概览（基线占位，功能题再钉门闩）",
+            "summary_zh": "联读齐套概览（出厂封袋旁灯按已封签单列判定）",
             "checks": checks,
         },
+    }
+
+
+def _pack_check(rows: list[dict[str, Any]], ref: str) -> dict[str, Any]:
+    from services.rules import SEALED_PACK_STATUSES
+
+    if not rows:
+        return {
+            "title": "packs",
+            "code": "empty",
+            "ok": False,
+            "detail": "尚无记录" + (f" · 引用={ref}" if ref else ""),
+        }
+    sealed = [r for r in rows if str(r.get("status")) in SEALED_PACK_STATUSES]
+    if sealed:
+        pack_no = ",".join(str(r.get("pack_no")) for r in sealed)
+        return {
+            "title": "packs",
+            "code": "sealed_locked",
+            "ok": False,
+            "detail": f"已封 {len(sealed)} 条（{pack_no}）已封签，禁止回改草稿"
+            + (f" · 引用={ref}" if ref else ""),
+            "sealed_count": len(sealed),
+        }
+    return {
+        "title": "packs",
+        "code": "draft_open",
+        "ok": True,
+        "detail": f"草稿 {len(rows)} 条，可继续" + (f" · 引用={ref}" if ref else ""),
+        "sealed_count": 0,
     }
 
 
@@ -42,7 +92,9 @@ def triage() -> dict[str, Any]:
     items = []
     snap = snapshot()
     for c in snap["readiness"]["checks"]:
-        if not c["ok"]:
+        if c.get("code") == "sealed_locked":
+            items.append({"kind": "已封锁定", "ref": "packs", "text": c["detail"]})
+        elif not c["ok"]:
             items.append({"kind": "缺册", "ref": c["title"], "text": c["detail"]})
     from services.rules import all_rule_entries
     for e in all_rule_entries():

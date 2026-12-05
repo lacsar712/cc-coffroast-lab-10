@@ -157,6 +157,24 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             except ValueError as e:
                 return json_bytes({"error": str(e)}, 400) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
+        if path.startswith(base + "/") and path.endswith("/issue") and method == "GET":
+            try:
+                require_login(req)
+            except PermissionError:
+                return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+            parts = path.strip("/").split("/")
+            try:
+                item_id = int(parts[2])
+            except Exception:
+                return json_bytes({"error": "bad id"}, 400) + (None, None, None)
+            svc = import_module(f"services.{modname}")
+            fn = getattr(svc, "issue_detail", None)
+            if fn is None:
+                return json_bytes({"error": "该工序无签发详情"}, 404) + (None, None, None)
+            try:
+                return json_bytes(fn(item_id)) + (None, None, None)
+            except ValueError as e:
+                return json_bytes({"error": str(e)}, 400) + (None, None, None)
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
                 u = require_write(req)
